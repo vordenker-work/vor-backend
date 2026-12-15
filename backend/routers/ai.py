@@ -83,8 +83,8 @@ async def _run_generation_job(student_id) -> None:
         try:
             plan = await generate_academic_plan(context.raw_input)
         except OllamaError as e:
-            fallback = build_fallback_ai_plan()
-            context.ai_plan = fallback.model_dump()
+            if context.ai_plan is None:
+                context.ai_plan = build_fallback_ai_plan().model_dump()
             context.ai_status = "FAILED"
             context.ai_last_error = str(e)[:4000]
             context.updated_at = datetime.now(timezone.utc)
@@ -104,8 +104,8 @@ async def _run_generation_job(student_id) -> None:
             .first()
         )
         if context:
-            fallback = build_fallback_ai_plan()
-            context.ai_plan = fallback.model_dump()
+            if context.ai_plan is None:
+                context.ai_plan = build_fallback_ai_plan().model_dump()
             context.ai_status = "FAILED"
             context.ai_last_error = f"Unexpected AI job failure: {str(e)}"[:4000]
             context.updated_at = datetime.now(timezone.utc)

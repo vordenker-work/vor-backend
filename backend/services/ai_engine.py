@@ -1,9 +1,11 @@
-"""Ollama-based AI academic plan generation service.
+"""MLX-VLM (OpenAI-compatible) / Ollama AI academic plan generation service.
 
 Reads configuration from environment variables:
-  OLLAMA_BASE_URL       (default: http://100.80.253.23:11434)
-  OLLAMA_MODEL          (default: qwen3:14b)
-  OLLAMA_TIMEOUT_SECONDS (default: 60)
+  LLM_BASE_URL          (fallback: OLLAMA_BASE_URL, default: http://100.80.253.23:8080)
+  LLM_MODEL             (fallback: OLLAMA_MODEL, default: LiquidAI/LFM3-1.7B-MLX-bf16)
+  LLM_TIMEOUT_SECONDS   (fallback: OLLAMA_TIMEOUT_SECONDS, default: 90)
+  LLM_MAX_TOKENS        (fallback: OLLAMA_NUM_PREDICT, default: 4096)
+  LLM_API_FORMAT        ("openai" or "ollama", default: "openai")
 """
 
 import json
@@ -20,19 +22,45 @@ from core.schemas import AIGeneratedPlan
 
 logger = logging.getLogger("ai_engine")
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://100.80.253.23:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "maternion/lfm2.5")
-OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
-OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "4096"))
-GENERATE_URL = f"{OLLAMA_BASE_URL}/api/generate"
+LLM_BASE_URL = (
+    os.getenv("LLM_BASE_URL")
+    or os.getenv("OLLAMA_BASE_URL")
+    or "http://100.80.253.23:8080"
+).rstrip("/")
+LLM_MODEL = (
+    os.getenv("LLM_MODEL")
+    or os.getenv("OLLAMA_MODEL")
+    or "LiquidAI/LFM3-1.7B-MLX-bf16"
+)
+LLM_TIMEOUT = int(
+    os.getenv("LLM_TIMEOUT_SECONDS")
+    or os.getenv("OLLAMA_TIMEOUT_SECONDS")
+    or "90"
+)
+LLM_MAX_TOKENS = int(
+    os.getenv("LLM_MAX_TOKENS")
+    or os.getenv("OLLAMA_NUM_PREDICT")
+    or "4096"
+)
+LLM_API_FORMAT = (os.getenv("LLM_API_FORMAT") or "openai").strip().lower()
+
+# Backwards-compatible aliases
+OLLAMA_BASE_URL = LLM_BASE_URL
+OLLAMA_MODEL = LLM_MODEL
+OLLAMA_TIMEOUT = LLM_TIMEOUT
+OLLAMA_NUM_PREDICT = LLM_MAX_TOKENS
+GENERATE_URL = (
+    f"{LLM_BASE_URL}/api/generate"
+    if LLM_API_FORMAT == "ollama"
+    else f"{LLM_BASE_URL}/v1/chat/completions"
+)
 
 
 def _build_prompt(raw_input: dict[str, Any]) -> str:
     """Build a structured prompt from the complete stored raw_input context."""
     raw_input_json = json.dumps(raw_input, ensure_ascii=True, indent=2, sort_keys=True)
 
-    return f"""/no_think
-You are a JSON generator for an academic planning app.
+    return f"""You are a JSON generator for an academic planning app.
 Return ONLY one valid JSON object. No markdown. No comments. No explanation.
 Do not include reasoning tags such as <think>, <reasoning>, or any text outside JSON.
 
@@ -97,9 +125,12 @@ Return this exact shape with filled values:
 
 
 class OllamaError(Exception):
-    """Raised when Ollama communication or parsing fails."""
+    """Raised when LLM communication or parsing fails."""
 
     pass
+
+
+LLMError = OllamaError
 
 
 ROADMAP_STATUS_ALIASES = {
@@ -294,10 +325,17 @@ def _repair_plan_dict(
                 TASK_PRIORITY_ALIASES,
             )
 
-            repaired_tasks.append(task_item)
+            repaired_tasks.append({
+                "title": task_item["title"],
+                "type": task_item["type"],
+                "duration_min": task_item["duration_min"],
+                "priority": task_item["priority"],
+            })
 
-        day_item["tasks"] = repaired_tasks
-        repaired_weekly_plan.append(day_item)
+        repaired_weekly_plan.append({
+            "day": day_item["day"],
+            "tasks": repaired_tasks,
+        })
 
     plan_dict["weekly_study_plan"] = repaired_weekly_plan
 
@@ -327,17 +365,36 @@ def _repair_plan_dict(
             item["ai_insight"] = ""
             defaults_inserted.append("academic_roadmap.ai_insight")
 
-        repaired_roadmap.append(item)
+        repaired_roadmap.append({
+            "title": item["title"],
+            "status": item["status"],
+            "progress_pct": item["progress_pct"],
+            "ai_insight": item["ai_insight"],
+        })
 
     plan_dict["academic_roadmap"] = repaired_roadmap
 
-    # 4. Repair metrics
+    # 4. Repair metrics & strip unexpected keys across all strict models
     metrics = plan_dict["metrics"]
-    metrics["academic_progress"] = _clamp_int(
-        metrics.get("academic_progress"), 0, 100, 0
-    )
-    metrics["career_readiness"] = _clamp_int(metrics.get("career_readiness"), 0, 100, 0)
-    metrics["task_load"] = _clamp_int(metrics.get("task_load"), 0, 100, 50)
+    repaired_metrics = {
+        "academic_progress": _clamp_int(metrics.get("academic_progress"), 0, 100, 0),
+        "career_readiness": _clamp_int(metrics.get("career_readiness"), 0, 100, 0),
+        "task_load": _clamp_int(metrics.get("task_load"), 0, 100, 50),
+    }
+
+    repaired_skill_analysis = {
+        "strengths": [str(x) for x in sa["strengths"] if str(x).strip()],
+        "weaknesses": [str(x) for x in sa["weaknesses"] if str(x).strip()],
+        "recommended_focus": [str(x) for x in sa["recommended_focus"] if str(x).strip()],
+    }
+
+    plan_dict = {
+        "student_summary": plan_dict["student_summary"],
+        "skill_analysis": repaired_skill_analysis,
+        "weekly_study_plan": repaired_weekly_plan,
+        "academic_roadmap": repaired_roadmap,
+        "metrics": repaired_metrics,
+    }
 
     # 5. Log concise summary of repair actions
     if (
@@ -348,7 +405,7 @@ def _repair_plan_dict(
         or defaults_inserted
     ):
         logger.info(
-            f"Ollama plan repaired - "
+            f"LLM plan repaired - "
             f"json_extracted: {json_extracted}, "
             f"dropped_days: {dropped_weekly_plan_items}, "
             f"dropped_tasks: {dropped_weekly_tasks}, "
@@ -360,74 +417,96 @@ def _repair_plan_dict(
 
 
 async def generate_academic_plan(raw_input: dict[str, Any]) -> AIGeneratedPlan:
-    """Call Ollama and return a validated AIGeneratedPlan.
+    """Call MLX-VLM (OpenAI-compatible) or Ollama and return a validated AIGeneratedPlan.
 
     Raises OllamaError on any failure (timeout, connection, bad JSON, schema mismatch).
     """
     prompt = _build_prompt(raw_input)
-    payload = {
-        "model": OLLAMA_MODEL,
-        "prompt": prompt,
-        "stream": False,
-        "options": {
-            "temperature": 0.3,
+    if LLM_API_FORMAT == "ollama":
+        payload: dict[str, Any] = {
+            "model": LLM_MODEL,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": 0.2,
+                "top_p": 0.8,
+                "top_k": 50,
+                "repeat_penalty": 1.08,
+                "num_predict": LLM_MAX_TOKENS,
+            },
+        }
+    else:
+        payload = {
+            "model": LLM_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
             "top_p": 0.8,
-            "top_k": 50,
-            "repeat_penalty": 1.08,
-            "num_predict": OLLAMA_NUM_PREDICT,
-        },
-    }
+            "max_tokens": LLM_MAX_TOKENS,
+            "enable_thinking": False,
+            "stream": False,
+        }
 
     start_time = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
             response = await client.post(GENERATE_URL, json=payload)
     except httpx.TimeoutException:
         duration = time.perf_counter() - start_time
         raise OllamaError(
-            f"Ollama timed out after {OLLAMA_TIMEOUT}s (actual duration: {duration:.2f}s)."
+            f"LLM request timed out after {LLM_TIMEOUT}s (actual duration: {duration:.2f}s)."
         )
     except httpx.ConnectError:
         raise OllamaError(
-            f"Cannot connect to Ollama at {OLLAMA_BASE_URL}. Check Tailscale."
+            f"Cannot connect to LLM server at {LLM_BASE_URL}. Check MLX-VLM / Tailscale."
         )
     except httpx.HTTPError as e:
-        raise OllamaError(f"HTTP error communicating with Ollama: {e}")
+        raise OllamaError(f"HTTP error communicating with LLM server: {e}")
 
     duration = time.perf_counter() - start_time
 
     if response.status_code != 200:
         raise OllamaError(
-            f"Ollama returned HTTP {response.status_code}: {response.text[:500]} (duration: {duration:.2f}s)"
+            f"LLM server returned HTTP {response.status_code}: {response.text[:500]} (duration: {duration:.2f}s)"
         )
 
-    # Extract the generated text from Ollama response envelope
+    # Extract the generated text from OpenAI or Ollama response envelope
     try:
         envelope = response.json()
     except Exception:
         raise OllamaError(
-            f"Ollama returned non-JSON response envelope: {response.text[:500]} (duration: {duration:.2f}s)"
+            f"LLM server returned non-JSON response envelope: {response.text[:500]} (duration: {duration:.2f}s)"
         )
 
-    raw_text = envelope.get("response", "")
-    done_reason = envelope.get("done_reason")
+    if LLM_API_FORMAT == "ollama":
+        raw_text = envelope.get("response", "")
+        done_reason = envelope.get("done_reason")
+        truncated = done_reason == "limit"
+    else:
+        choices = envelope.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise OllamaError(
+                f"LLM response missing choices: {response.text[:500]} (duration: {duration:.2f}s)"
+            )
+        message = choices[0].get("message") or {}
+        raw_text = message.get("content") or ""
+        done_reason = choices[0].get("finish_reason")
+        truncated = done_reason == "length"
+
     raw_len = len(raw_text)
 
-    # Logging stats
     logger.info(
-        f"Ollama stats - Model: {OLLAMA_MODEL}, duration: {duration:.2f}s, "
+        f"LLM stats - Format: {LLM_API_FORMAT}, Model: {LLM_MODEL}, duration: {duration:.2f}s, "
         f"raw_len: {raw_len}, done_reason: {done_reason}"
     )
 
     if not raw_text.strip():
         raise OllamaError(
-            f"Ollama returned an empty response body. done_reason: {done_reason}, duration: {duration:.2f}s"
+            f"LLM returned an empty response body. done_reason: {done_reason}, duration: {duration:.2f}s"
         )
 
-    # If done_reason is limit, the response was truncated
-    if done_reason == "limit":
+    if truncated:
         raise OllamaError(
-            f"Ollama generation was truncated (reached token limit of {OLLAMA_NUM_PREDICT}). "
+            f"LLM generation was truncated (reached token limit of {LLM_MAX_TOKENS}). "
             f"done_reason: {done_reason}, raw_len: {raw_len}, duration: {duration:.2f}s. "
             f"Raw text start: {raw_text[:300]}"
         )
@@ -445,20 +524,25 @@ async def generate_academic_plan(raw_input: dict[str, Any]) -> AIGeneratedPlan:
 
     extracted_len = len(json_text)
 
-    # Parse the extracted text as JSON.
+    # Parse the extracted text as JSON (falling back to raw_decode if the model emitted a stray trailing brace/text).
     try:
         plan_dict = json.loads(json_text)
     except json.JSONDecodeError as e:
-        parse_err_cat = type(e).__name__
-        looks_truncated = not json_text.strip().endswith("}")
-        truncation_flag = (
-            " (looks truncated - no closing brace)" if looks_truncated else ""
-        )
-        raise OllamaError(
-            f"Ollama output is not valid JSON. Error: {e} ({parse_err_cat}){truncation_flag}. "
-            f"raw_len: {raw_len}, extracted_len: {extracted_len}, done_reason: {done_reason}, duration: {duration:.2f}s. "
-            f"Raw snippet: {json_text[:200]} ... {json_text[-200:] if extracted_len > 400 else ''}"
-        )
+        try:
+            plan_dict, end_pos = json.JSONDecoder().raw_decode(json_text)
+            if end_pos < len(json_text):
+                json_extracted = True
+        except json.JSONDecodeError:
+            parse_err_cat = type(e).__name__
+            looks_truncated = not json_text.strip().endswith("}")
+            truncation_flag = (
+                " (looks truncated - no closing brace)" if looks_truncated else ""
+            )
+            raise OllamaError(
+                f"LLM output is not valid JSON. Error: {e} ({parse_err_cat}){truncation_flag}. "
+                f"raw_len: {raw_len}, extracted_len: {extracted_len}, done_reason: {done_reason}, duration: {duration:.2f}s. "
+                f"Raw snippet: {json_text[:200]} ... {json_text[-200:] if extracted_len > 400 else ''}"
+            )
 
     # Repair common model mistakes before strict validation
     if not isinstance(plan_dict, dict):
