@@ -1,9 +1,9 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, DateTime, ForeignKey, Integer, Float, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from core.database import Base
-from models.column_types import JsonDocument
+from models.column_types import JsonDocument, StringList
 
 
 class Student(Base):
@@ -68,6 +68,9 @@ class Recruiter(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    company_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    company_location: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    company_website: Mapped[str | None] = mapped_column(String(255), nullable=True)
     bio: Mapped[str] = mapped_column(Text, default="", nullable=False)
     skills: Mapped[str] = mapped_column(Text, default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -103,6 +106,8 @@ class Job(Base):
     gpa: Mapped[str] = mapped_column(String(50), default="", nullable=False)
     languages: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     other_reqs: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    # PostgreSQL server_default is defined in Alembic 0002 so SQLite test create_all stays valid.
+    skills: Mapped[list[str]] = mapped_column(StringList(), default=list, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),
@@ -133,6 +138,8 @@ class JobApplication(Base):
     student_major: Mapped[str] = mapped_column(String(255), default="", nullable=False)
     student_year: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="applied", nullable=False)
+    cv_snapshot: Mapped[dict[str, object] | None] = mapped_column(JsonDocument, nullable=True)
+    cv_submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     applied_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),
@@ -156,9 +163,11 @@ class StudentCV(Base):
     gpa: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     skills: Mapped[str] = mapped_column(Text, default="", nullable=False)
     languages: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    projects: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     bio: Mapped[str] = mapped_column(Text, default="", nullable=False)
     avatar: Mapped[str] = mapped_column(Text, default="", nullable=False)
     certificates: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),
