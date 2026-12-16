@@ -5,10 +5,19 @@ from alembic import command
 from sqlalchemy import create_engine, inspect, text
 
 from conftest import (
+    REPO_ROOT,
     build_alembic_config,
     create_ephemeral_postgres_db,
     drop_ephemeral_postgres_db,
 )
+
+LEGACY_SCHEMA = (REPO_ROOT / "tests/fixtures/legacy_042fdeb.sql").read_text()
+SCHEMA_QUERY = (REPO_ROOT / "docs/schema.sql").read_text()
+
+
+def schema(engine):
+    with engine.connect() as conn:
+        return conn.exec_driver_sql(SCHEMA_QUERY).all()
 
 
 def test_fresh_install_upgrade_and_downgrade(postgres_admin_url: str):
@@ -16,7 +25,11 @@ def test_fresh_install_upgrade_and_downgrade(postgres_admin_url: str):
     cfg = build_alembic_config(db_url)
     engine = create_engine(db_url)
     try:
+        command.upgrade(cfg, "0001_baseline")
+        baseline = schema(engine)
         command.upgrade(cfg, "head")
+        fresh = schema(engine)
+        command.check(cfg)
 
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
@@ -67,8 +80,13 @@ def test_fresh_install_upgrade_and_downgrade(postgres_admin_url: str):
         remaining = set(inspect(engine).get_table_names()) - {"alembic_version"}
         assert remaining == set()
 
+        with engine.begin() as conn:
+            conn.exec_driver_sql(LEGACY_SCHEMA)
+        assert schema(engine) == baseline
+        command.stamp(cfg, "0001_baseline")
         command.upgrade(cfg, "head")
-        assert "jobs" in inspect(engine).get_table_names()
+        assert schema(engine) == fresh
+        command.check(cfg)
     finally:
         engine.dispose()
         drop_ephemeral_postgres_db(postgres_admin_url, db_name)
@@ -83,10 +101,8 @@ def test_upgrade_from_baseline_preserves_existing_data_and_privacy(postgres_admi
     student_id = uuid.uuid4()
 
     try:
-        # Simulate an existing v0.2.0 production database stamped at 0001_baseline.
-        command.upgrade(cfg, "0001_baseline")
-
         with engine.begin() as conn:
+            conn.exec_driver_sql(LEGACY_SCHEMA)
             conn.execute(
                 text(
                     "INSERT INTO recruiters "
@@ -133,9 +149,17 @@ def test_upgrade_from_baseline_preserves_existing_data_and_privacy(postgres_admi
                 {"jid": job_id, "sid": student_id, "now": now},
             ).scalar_one()
 
+        command.stamp(cfg, "0001_baseline")
+        command.upgrade(cfg, "0003_fp2_cv_snapshots")
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT cv_snapshot IS NULL FROM job_applications"))
+            conn.exec_driver_sql("ALTER TABLE jobs ALTER COLUMN status SET DEFAULT 'active'")
+            conn.exec_driver_sql("UPDATE job_applications SET cv_snapshot = 'null'::jsonb")
         command.upgrade(cfg, "head")
+        command.check(cfg)
 
         with engine.connect() as conn:
+            assert conn.scalar(text("SELECT cv_snapshot IS NULL FROM job_applications"))
             recruiter_row = conn.execute(
                 text(
                     "SELECT company_name, company_location, company_website "

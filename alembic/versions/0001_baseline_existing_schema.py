@@ -1,4 +1,4 @@
-"""Baseline schema matching pre-FP2 production (v0.2.0).
+"""Baseline schema from the pre-FP2 models at 042fdeb.
 
 Revision ID: 0001_baseline
 Revises:
@@ -30,7 +30,7 @@ def upgrade() -> None:
         sa.Column("username", sa.String(length=50), nullable=False, unique=True),
         sa.Column("display_name", sa.String(length=255), nullable=True),
         sa.Column("major", sa.String(length=255), nullable=True),
-        sa.Column("student_year", sa.Integer(), nullable=False, server_default="1"),
+        sa.Column("student_year", sa.Integer(), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
@@ -47,7 +47,7 @@ def upgrade() -> None:
         ),
         sa.Column("raw_input", _json_column_type(), nullable=False),
         sa.Column("ai_plan", _json_column_type(), nullable=True),
-        sa.Column("ai_status", sa.String(length=50), nullable=False, server_default="EMPTY"),
+        sa.Column("ai_status", sa.String(length=50), nullable=False),
         sa.Column("ai_last_error", sa.Text(), nullable=True),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
@@ -58,9 +58,9 @@ def upgrade() -> None:
         sa.Column("email", sa.String(length=255), nullable=False, unique=True),
         sa.Column("password_hash", sa.String(length=255), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("title", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("bio", sa.Text(), nullable=False, server_default=""),
-        sa.Column("skills", sa.Text(), nullable=False, server_default=""),
+        sa.Column("title", sa.String(length=255), nullable=False),
+        sa.Column("bio", sa.Text(), nullable=False),
+        sa.Column("skills", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
@@ -74,17 +74,17 @@ def upgrade() -> None:
             sa.ForeignKey("recruiters.id", ondelete="SET NULL"),
             nullable=True,
         ),
-        sa.Column("posted_by", sa.String(length=255), nullable=False, server_default="system"),
+        sa.Column("posted_by", sa.String(length=255), nullable=False),
         sa.Column("title", sa.String(length=255), nullable=False),
         sa.Column("company", sa.String(length=255), nullable=False),
         sa.Column("description", sa.Text(), nullable=False),
         sa.Column("salary", sa.String(length=120), nullable=False),
         sa.Column("location", sa.String(length=255), nullable=False),
-        sa.Column("status", sa.String(length=20), nullable=False, server_default="active"),
-        sa.Column("logo", sa.Text(), nullable=False, server_default=""),
-        sa.Column("gpa", sa.String(length=50), nullable=False, server_default=""),
-        sa.Column("languages", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("other_reqs", sa.Text(), nullable=False, server_default=""),
+        sa.Column("status", sa.String(length=20), nullable=False),
+        sa.Column("logo", sa.Text(), nullable=False),
+        sa.Column("gpa", sa.String(length=50), nullable=False),
+        sa.Column("languages", sa.String(length=255), nullable=False),
+        sa.Column("other_reqs", sa.Text(), nullable=False),
         sa.Column("created_at", sa.DateTime(), nullable=False),
     )
 
@@ -104,10 +104,10 @@ def upgrade() -> None:
             nullable=True,
         ),
         sa.Column("user_email", sa.String(length=255), nullable=False),
-        sa.Column("student_name", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("student_major", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("student_year", sa.Integer(), nullable=False, server_default="1"),
-        sa.Column("status", sa.String(length=30), nullable=False, server_default="applied"),
+        sa.Column("student_name", sa.String(length=255), nullable=False),
+        sa.Column("student_major", sa.String(length=255), nullable=False),
+        sa.Column("student_year", sa.Integer(), nullable=False),
+        sa.Column("status", sa.String(length=30), nullable=False),
         sa.Column("applied_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint("user_email", "job_id", name="uq_job_application_email_job"),
     )
@@ -123,14 +123,14 @@ def upgrade() -> None:
         ),
         sa.Column("email", sa.String(length=255), nullable=False, unique=True),
         sa.Column("name", sa.String(length=255), nullable=False),
-        sa.Column("major", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("university", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("gpa", sa.Float(), nullable=False, server_default="0"),
-        sa.Column("skills", sa.Text(), nullable=False, server_default=""),
-        sa.Column("languages", sa.String(length=255), nullable=False, server_default=""),
-        sa.Column("bio", sa.Text(), nullable=False, server_default=""),
-        sa.Column("avatar", sa.Text(), nullable=False, server_default=""),
-        sa.Column("certificates", sa.Text(), nullable=False, server_default="[]"),
+        sa.Column("major", sa.String(length=255), nullable=False),
+        sa.Column("university", sa.String(length=255), nullable=False),
+        sa.Column("gpa", sa.Float(), nullable=False),
+        sa.Column("skills", sa.Text(), nullable=False),
+        sa.Column("languages", sa.String(length=255), nullable=False),
+        sa.Column("bio", sa.Text(), nullable=False),
+        sa.Column("avatar", sa.Text(), nullable=False),
+        sa.Column("certificates", sa.Text(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
     )
 
