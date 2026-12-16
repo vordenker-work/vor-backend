@@ -1,15 +1,15 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, DateTime, ForeignKey, Integer, Float, Text, UniqueConstraint
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy import String, DateTime, ForeignKey, Integer, Float, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from core.database import Base
+from models.column_types import JsonDocument
 
 
 class Student(Base):
     __tablename__ = "students"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
@@ -36,12 +36,12 @@ class Student(Base):
 class StudentContext(Base):
     __tablename__ = "student_context"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     student_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("students.id", ondelete="CASCADE"), unique=True, nullable=False
+        Uuid(as_uuid=True), ForeignKey("students.id", ondelete="CASCADE"), unique=True, nullable=False
     )
-    raw_input: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
-    ai_plan: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+    raw_input: Mapped[dict[str, object]] = mapped_column(JsonDocument, nullable=False)
+    ai_plan: Mapped[dict[str, object] | None] = mapped_column(JsonDocument, nullable=True)
     ai_status: Mapped[str] = mapped_column(String(50), default="EMPTY", nullable=False)
     ai_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -63,7 +63,7 @@ class StudentContext(Base):
 class Recruiter(Base):
     __tablename__ = "recruiters"
 
-    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -90,7 +90,7 @@ class Job(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     recruiter_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("recruiters.id", ondelete="SET NULL"), nullable=True
+        Uuid(as_uuid=True), ForeignKey("recruiters.id", ondelete="SET NULL"), nullable=True
     )
     posted_by: Mapped[str] = mapped_column(String(255), default="system", nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -126,7 +126,7 @@ class JobApplication(Base):
         Integer, ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False
     )
     student_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("students.id", ondelete="SET NULL"), nullable=True
+        Uuid(as_uuid=True), ForeignKey("students.id", ondelete="SET NULL"), nullable=True
     )
     user_email: Mapped[str] = mapped_column(String(255), nullable=False)
     student_name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
@@ -147,7 +147,7 @@ class StudentCV(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     student_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("students.id", ondelete="SET NULL"), nullable=True
+        Uuid(as_uuid=True), ForeignKey("students.id", ondelete="SET NULL"), nullable=True
     )
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)

@@ -4,14 +4,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from core.database import engine
-from models import models
 from routers import ai, auth, marketplace, recruiters, sync, ws
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    models.Base.metadata.create_all(bind=engine)
+    # Schema creation and upgrades are managed exclusively by Alembic.
     if os.getenv("SEED_DEMO_JOBS", "true").lower() == "true":
         marketplace.seed_demo_jobs_if_empty()
     yield
