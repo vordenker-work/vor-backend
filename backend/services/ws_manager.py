@@ -1,24 +1,32 @@
 import json
 import logging
+import uuid
+
 from fastapi import WebSocket
 
 logger = logging.getLogger("ws_manager")
 
 
 class ConnectionManager:
-    """In-memory WebSocket connection registry for live notifications and chat."""
-
     def __init__(self) -> None:
         self.connections: list[dict] = []
 
-    async def connect(self, websocket: WebSocket, email: str | None = None) -> None:
+    async def connect(
+        self,
+        websocket: WebSocket,
+        *,
+        role: str,
+        user_id: uuid.UUID,
+    ) -> None:
         await websocket.accept()
-        self.connections.append({"websocket": websocket, "email": email})
-        logger.info(f"WS connected (email={email}, active={len(self.connections)})")
+        self.connections.append(
+            {"websocket": websocket, "role": role, "user_id": user_id}
+        )
+        logger.info("WS connected (role=%s, active=%d)", role, len(self.connections))
 
     def disconnect(self, websocket: WebSocket) -> None:
         self.connections = [c for c in self.connections if c["websocket"] != websocket]
-        logger.info(f"WS disconnected (active={len(self.connections)})")
+        logger.info("WS disconnected (active=%d)", len(self.connections))
 
     async def broadcast(self, data: dict) -> None:
         message = json.dumps(data)
@@ -28,13 +36,17 @@ class ConnectionManager:
             except Exception:
                 self.disconnect(conn["websocket"])
 
-    async def send_to_email(self, email: str | None, data: dict) -> None:
-        if not email:
+    async def send_to_user(
+        self,
+        role: str,
+        user_id: uuid.UUID | None,
+        data: dict,
+    ) -> None:
+        if user_id is None:
             return
-        target = email.lower().strip()
         message = json.dumps(data)
         for conn in list(self.connections):
-            if (conn.get("email") or "").lower().strip() == target:
+            if conn["role"] == role and conn["user_id"] == user_id:
                 try:
                     await conn["websocket"].send_text(message)
                 except Exception:

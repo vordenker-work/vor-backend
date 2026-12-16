@@ -3,12 +3,20 @@ from datetime import datetime, timezone
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session, joinedload
+from fastapi.responses import JSONResponse
+from sqlalchemy import case, func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from core import schemas
 from core.auth_deps import get_current_recruiter, get_current_student
 from core.database import SessionLocal, get_db
 from models import models
+from services.recruiter_access import (
+    get_owned_application,
+    get_owned_job,
+    recruiter_owns_job_filter,
+)
 from services.ws_manager import ws_manager
 
 logger = logging.getLogger("marketplace_router")
@@ -21,6 +29,7 @@ SEED_JOBS = [
         "$160k - $210k",
         "San Francisco, CA (Remote)",
         "We are looking for an exceptional Staff Frontend Architect to lead the future of web deployment UI. You will work on optimizing rendering paths, improving component design models, and shaping next-generation SaaS features.\n\n### Requirements:\n- 7+ years of building web applications\n- Expertise in React internals and Next.js routers\n- Passion for micro-interactions and performance optimization\n- Strong experience writing clean CSS animations",
+        ["React", "Next.js", "TypeScript", "CSS"],
     ),
     (
         "Rust Systems Engineer",
@@ -28,6 +37,7 @@ SEED_JOBS = [
         "$180k - $240k",
         "San Francisco, CA (Onsite)",
         "Anthropic is looking for a Rust systems engineer to lead core latency reduction teams. You will work directly at the interface of CUDA pipelines, compiler tooling, and web clients to ensure fast, real-time responses.\n\n### Key Tasks:\n- Build low-latency interfaces in native Rust\n- Integrate WebAssembly backends into the browser UI\n- Optimize memory models and core algorithms",
+        ["Rust", "WebAssembly", "Systems"],
     ),
     (
         "DevOps & Cloud Engineer",
@@ -35,6 +45,7 @@ SEED_JOBS = [
         "$140k - $175k",
         "Dublin, Ireland (Remote)",
         "Join Stripe's Core Infrastructure team to engineer resilient cloud pipelines. This role handles large scaling configurations, automated validation loops, and ensures absolute site reliability for millions of transactions.\n\n### Your Profile:\n- Strong knowledge of AWS cloud services and Terraform configurations\n- Competence in writing production shell files and Go scripts\n- Deep commitment to cloud security best practices",
+        ["AWS", "Terraform", "Go", "Linux"],
     ),
     (
         "Product Engineer",
@@ -42,6 +53,7 @@ SEED_JOBS = [
         "$130k - $160k",
         "Remote (Global)",
         "We are seeking a senior designer/engineer hybrid to craft smooth project management flows. Linear's interface is celebrated for its low latency, high utility, and beautiful typography. You will build core client interactions.\n\n### Specifications:\n- Outstanding mastery of React, CSS variables, and layout systems\n- Deep visual styling eye: spacing, font scale, micro-interactions\n- Ability to work autonomously in global teams",
+        ["React", "TypeScript", "CSS"],
     ),
     (
         "Systems Engineer (Node/TS)",
@@ -49,6 +61,7 @@ SEED_JOBS = [
         "$110k - $145k",
         "Singapore (Hybrid)",
         "Supabase seeks systems devs to work on PostgreSQL client libraries and serverless functions infrastructure. Help open source developers launch products in minutes with reliable server templates and instant API backends.",
+        ["TypeScript", "Node.js", "PostgreSQL"],
     ),
     (
         "Interactive UI/UX Designer",
@@ -56,6 +69,7 @@ SEED_JOBS = [
         "$150k - $185k",
         "New York, NY (Hybrid)",
         "Help build the canvas of the web. Figma is recruiting creative engineers to push the boundaries of multiplayer design systems. Experience in web canvas, matrix operations, and rich gesture animations is strongly preferred.",
+        ["Figma", "Canvas", "TypeScript"],
     ),
 ]
 
@@ -64,7 +78,7 @@ def seed_demo_jobs_if_empty() -> None:
     db = SessionLocal()
     try:
         if db.query(models.Job).count() == 0:
-            for title, company, salary, location, description in SEED_JOBS:
+            for title, company, salary, location, description, skills in SEED_JOBS:
                 db.add(
                     models.Job(
                         title=title,
@@ -72,23 +86,34 @@ def seed_demo_jobs_if_empty() -> None:
                         salary=salary,
                         location=location,
                         description=description,
+                        skills=skills,
                         posted_by="system",
                         status="active",
                     )
                 )
             db.commit()
             logger.info("Seeded %d starter jobs.", len(SEED_JOBS))
-    except Exception as e:
+    except Exception as exc:
         db.rollback()
-        logger.warning("Skipping starter job seed: %s", e)
+        logger.warning("Skipping starter job seed: %s", exc)
     finally:
         db.close()
 
 
-def _owns_job(job: models.Job, recruiter: models.Recruiter) -> bool:
-    if job.recruiter_id is not None:
-        return job.recruiter_id == recruiter.id
-    return job.posted_by.lower().strip() == recruiter.email.lower().strip()
+def _normalize_skills(raw_skills: list[str] | None) -> list[str]:
+    if not raw_skills:
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_skills:
+        text = str(item).strip()
+        if not text:
+            continue
+        key = text.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(text)
+    return cleaned
 
 
 def _job_to_response(job: models.Job) -> schemas.JobResponse:
@@ -105,17 +130,98 @@ def _job_to_response(job: models.Job) -> schemas.JobResponse:
         gpa=job.gpa,
         languages=job.languages,
         other_reqs=job.other_reqs,
+        skills=list(job.skills or []),
         created_at=job.created_at,
     )
 
 
-# ==================== JOBS ====================
+def _job_to_recruiter_summary(
+    job: models.Job,
+    counts: tuple[int, int, int],
+) -> schemas.RecruiterJobSummary:
+    total_apps, new_apps, interviews = counts
+    return schemas.RecruiterJobSummary(
+        **_job_to_response(job).model_dump(),
+        total_applications=total_apps,
+        new_applications=new_apps,
+        interview_count=interviews,
+    )
+
+
+def _application_counts_by_job(
+    db: Session,
+    job_ids: list[int],
+) -> dict[int, tuple[int, int, int]]:
+    if not job_ids:
+        return {}
+    rows = (
+        db.query(
+            models.JobApplication.job_id,
+            func.count(models.JobApplication.id),
+            func.sum(case((models.JobApplication.status == "applied", 1), else_=0)),
+            func.sum(case((models.JobApplication.status == "interview", 1), else_=0)),
+        )
+        .filter(models.JobApplication.job_id.in_(job_ids))
+        .group_by(models.JobApplication.job_id)
+        .all()
+    )
+    return {
+        job_id: (int(total or 0), int(new_count or 0), int(interview_count or 0))
+        for job_id, total, new_count, interview_count in rows
+    }
+
+
+def _cv_to_response(cv: models.StudentCV) -> schemas.CVResponse:
+    return schemas.CVResponse(
+        id=cv.id,
+        student_id=cv.student_id,
+        name=cv.name,
+        email=cv.email,
+        major=cv.major,
+        university=cv.university,
+        gpa=cv.gpa,
+        skills=cv.skills,
+        languages=cv.languages,
+        projects=cv.projects,
+        bio=cv.bio,
+        avatar=cv.avatar,
+        certificates=cv.certificates,
+        is_published=cv.is_published,
+        source="cv_builder",
+    )
+
+
+def _snapshot_from_student_cv(cv: models.StudentCV) -> dict[str, Any]:
+    return {
+        "name": cv.name,
+        "email": cv.email,
+        "major": cv.major,
+        "university": cv.university,
+        "gpa": cv.gpa,
+        "skills": cv.skills,
+        "languages": cv.languages,
+        "projects": cv.projects,
+        "bio": cv.bio,
+        "certificates": cv.certificates,
+    }
+
+
+def _find_student_cv(db: Session, student: models.Student) -> models.StudentCV | None:
+    email = student.email.lower().strip()
+    return (
+        db.query(models.StudentCV)
+        .filter(
+            (models.StudentCV.student_id == student.id)
+            | (func.lower(models.StudentCV.email) == email)
+        )
+        .first()
+    )
 
 
 @router.get("/jobs", response_model=list[schemas.JobResponse])
 def list_jobs(db: Annotated[Session, Depends(get_db)]):
     jobs = db.query(models.Job).order_by(models.Job.id.desc()).all()
-    return [_job_to_response(j) for j in jobs]
+    return [_job_to_response(job) for job in jobs]
 
 
 @router.get("/jobs/{job_id}", response_model=schemas.JobResponse)
@@ -124,6 +230,32 @@ def get_job(job_id: int, db: Annotated[Session, Depends(get_db)]):
     if not job:
         raise HTTPException(status_code=404, detail="Job listing not found.")
     return _job_to_response(job)
+
+
+@router.get("/recruiter/jobs", response_model=list[schemas.RecruiterJobSummary])
+def list_recruiter_jobs(
+    db: Annotated[Session, Depends(get_db)],
+    current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
+):
+    jobs = (
+        db.query(models.Job)
+        .filter(recruiter_owns_job_filter(current_recruiter))
+        .order_by(models.Job.id.desc())
+        .all()
+    )
+    counts = _application_counts_by_job(db, [job.id for job in jobs])
+    return [_job_to_recruiter_summary(job, counts.get(job.id, (0, 0, 0))) for job in jobs]
+
+
+@router.get("/recruiter/jobs/{job_id}", response_model=schemas.RecruiterJobSummary)
+def get_recruiter_job(
+    job_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
+):
+    job = get_owned_job(db, job_id, current_recruiter)
+    counts = _application_counts_by_job(db, [job.id])
+    return _job_to_recruiter_summary(job, counts.get(job.id, (0, 0, 0)))
 
 
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
@@ -144,12 +276,17 @@ def create_job(
         gpa=payload.gpa.strip(),
         languages=payload.languages.strip(),
         other_reqs=payload.other_reqs.strip(),
+        skills=_normalize_skills(payload.skills),
         status="active",
     )
     db.add(job)
     db.commit()
     db.refresh(job)
-    return {"success": True, "message": "Job posted successfully", "job": _job_to_response(job)}
+    return {
+        "success": True,
+        "message": "Job posted successfully",
+        "job": _job_to_response(job),
+    }
 
 
 @router.put("/jobs/{job_id}")
@@ -159,11 +296,7 @@ def update_job(
     db: Annotated[Session, Depends(get_db)],
     current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
 ):
-    job = db.query(models.Job).filter(models.Job.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job listing not found.")
-    if not _owns_job(job, current_recruiter):
-        raise HTTPException(status_code=403, detail="You do not have permission to edit this job.")
+    job = get_owned_job(db, job_id, current_recruiter)
 
     job.title = payload.title.strip()
     job.company = payload.company.strip()
@@ -174,8 +307,18 @@ def update_job(
     job.gpa = payload.gpa.strip()
     job.languages = payload.languages.strip()
     job.other_reqs = payload.other_reqs.strip()
+
+    # Preserve existing skills when older clients omit the skills field.
+    if "skills" in payload.model_fields_set and payload.skills is not None:
+        job.skills = _normalize_skills(payload.skills)
+
     db.commit()
-    return {"success": True, "message": "Job listing updated successfully."}
+    db.refresh(job)
+    return {
+        "success": True,
+        "message": "Job listing updated successfully.",
+        "job": _job_to_response(job),
+    }
 
 
 @router.delete("/jobs/{job_id}")
@@ -184,12 +327,7 @@ def delete_job(
     db: Annotated[Session, Depends(get_db)],
     current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
 ):
-    job = db.query(models.Job).filter(models.Job.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job listing not found.")
-    if not _owns_job(job, current_recruiter):
-        raise HTTPException(status_code=403, detail="You do not have permission to delete this job.")
-
+    job = get_owned_job(db, job_id, current_recruiter)
     db.delete(job)
     db.commit()
     return {"success": True, "message": "Job listing deleted successfully."}
@@ -202,12 +340,7 @@ async def update_job_status(
     db: Annotated[Session, Depends(get_db)],
     current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
 ):
-    job = db.query(models.Job).filter(models.Job.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job listing not found.")
-    if not _owns_job(job, current_recruiter):
-        raise HTTPException(status_code=403, detail="You do not have permission to edit this job.")
-
+    job = get_owned_job(db, job_id, current_recruiter)
     job.status = payload.status
     db.commit()
 
@@ -215,9 +348,6 @@ async def update_job_status(
         {"type": "job_status_update", "job_id": job_id, "status": payload.status}
     )
     return {"success": True, "message": f"Job status updated to {payload.status}."}
-
-
-# ==================== APPLICATIONS & NOTIFICATIONS ====================
 
 
 @router.post("/jobs/{job_id}/apply", status_code=status.HTTP_201_CREATED)
@@ -230,8 +360,32 @@ async def apply_to_job(
     job = db.query(models.Job).filter(models.Job.id == job_id).first()
     if not job:
         raise HTTPException(status_code=404, detail="Job listing not found.")
+
+    # Duplicate submissions are idempotent: preserve original snapshot, applied_at, and status.
+    existing = (
+        db.query(models.JobApplication)
+        .filter(
+            models.JobApplication.user_email == current_student.email,
+            models.JobApplication.job_id == job_id,
+        )
+        .first()
+    )
+    if existing:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "success": True,
+                "already_applied": True,
+                "application_id": existing.id,
+                "message": "Job application already submitted.",
+            },
+        )
+
     if job.status == "closed":
-        raise HTTPException(status_code=400, detail="This job listing is no longer accepting applications.")
+        raise HTTPException(
+            status_code=400,
+            detail="This job listing is no longer accepting applications.",
+        )
 
     display_name = (
         (payload.display_name if payload and payload.display_name else None)
@@ -250,66 +404,81 @@ async def apply_to_job(
         or 1
     )
 
-    existing = (
-        db.query(models.JobApplication)
-        .filter(
-            models.JobApplication.user_email == current_student.email,
-            models.JobApplication.job_id == job_id,
-        )
-        .first()
-    )
-    now = datetime.now(timezone.utc)
-    if existing:
-        existing.applied_at = now
-        existing.student_id = current_student.id
-        if display_name:
-            existing.student_name = display_name
-        if major:
-            existing.student_major = major
-        existing.student_year = student_year
-    else:
-        db.add(
-            models.JobApplication(
-                job_id=job_id,
-                student_id=current_student.id,
-                user_email=current_student.email,
-                student_name=display_name,
-                student_major=major,
-                student_year=student_year,
-                status="applied",
-                applied_at=now,
+    cv_snapshot: dict[str, Any] | None = None
+    if payload and payload.cv_snapshot is not None:
+        cv_snapshot = payload.cv_snapshot.model_dump()
+    elif payload and payload.attach_cv:
+        saved_cv = _find_student_cv(db, current_student)
+        if not saved_cv:
+            raise HTTPException(
+                status_code=400,
+                detail="No saved CV found to attach to this application.",
             )
-        )
-    db.commit()
+        cv_snapshot = _snapshot_from_student_cv(saved_cv)
 
-    message_text = (
-        f"Ứng viên {display_name} vừa ứng tuyển vào vị trí {job.title} tại {job.company}!"
+    now = datetime.now(timezone.utc)
+    application = models.JobApplication(
+        job_id=job_id,
+        student_id=current_student.id,
+        user_email=current_student.email,
+        student_name=display_name,
+        student_major=major,
+        student_year=student_year,
+        status="applied",
+        cv_snapshot=cv_snapshot,
+        cv_submitted_at=now if cv_snapshot is not None else None,
+        applied_at=now,
     )
-    applicant_data = {
-        "name": display_name,
-        "email": current_student.email,
-        "major": major or "Chưa cập nhật",
-        "student_year": student_year,
-        "job_title": job.title,
-        "job_company": job.company,
-    }
-    await ws_manager.send_to_email(
-        job.posted_by,
+    db.add(application)
+    try:
+        db.commit()
+        db.refresh(application)
+    except IntegrityError:
+        db.rollback()
+        existing = (
+            db.query(models.JobApplication)
+            .filter(
+                models.JobApplication.user_email == current_student.email,
+                models.JobApplication.job_id == job_id,
+            )
+            .first()
+        )
+        if existing:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "success": True,
+                    "already_applied": True,
+                    "application_id": existing.id,
+                    "message": "Job application already submitted.",
+                },
+            )
+        raise
+
+    await ws_manager.send_to_user(
+        "recruiter",
+        job.recruiter_id,
         {
             "type": "notification",
-            "message": message_text,
-            "applicant": applicant_data,
+            "application_id": application.id,
+            "job_id": job.id,
+            "message": f"Ứng viên {display_name} vừa ứng tuyển vào vị trí {job.title} tại {job.company}.",
+            "applicant": {
+                "name": display_name,
+                "email": current_student.email,
+                "major": major or "Chưa cập nhật",
+                "student_year": student_year,
+                "job_title": job.title,
+                "job_company": job.company,
+            },
         },
     )
-    await ws_manager.broadcast(
-        {
-            "type": "chat",
-            "username": "Hệ thống (Thông báo)",
-            "message": message_text,
-            "timestamp": now.strftime("%H:%M"),
-        }
-    )
-    return {"success": True, "message": "Job application registered."}
+    return {
+        "success": True,
+        "already_applied": False,
+        "application_id": application.id,
+        "message": "Job application registered.",
+    }
 
 
 @router.get("/applications/me", response_model=list[int])
@@ -322,24 +491,27 @@ def get_my_applications(
         .filter(models.JobApplication.user_email == current_student.email)
         .all()
     )
-    return [r[0] for r in rows]
+    return [row[0] for row in rows]
 
 
 @router.get("/recruiter/applications", response_model=list[schemas.RecruiterApplicationItem])
 def get_recruiter_applications(
     db: Annotated[Session, Depends(get_db)],
     current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
+    job_id: int | None = None,
 ):
-    rows = (
+    if job_id is not None:
+        get_owned_job(db, job_id, current_recruiter)
+
+    query = (
         db.query(models.JobApplication, models.Job)
         .join(models.Job, models.JobApplication.job_id == models.Job.id)
-        .filter(
-            (models.Job.recruiter_id == current_recruiter.id)
-            | (models.Job.posted_by == current_recruiter.email)
-        )
-        .order_by(models.JobApplication.applied_at.desc())
-        .all()
+        .filter(recruiter_owns_job_filter(current_recruiter))
     )
+    if job_id is not None:
+        query = query.filter(models.JobApplication.job_id == job_id)
+
+    rows = query.order_by(models.JobApplication.applied_at.desc()).all()
     return [
         schemas.RecruiterApplicationItem(
             application_id=app.id,
@@ -352,9 +524,38 @@ def get_recruiter_applications(
             application_status=app.status,
             job_title=job.title,
             job_company=job.company,
+            has_cv_snapshot=app.cv_snapshot is not None,
         )
         for app, job in rows
     ]
+
+
+@router.get(
+    "/recruiter/applications/{application_id}",
+    response_model=schemas.RecruiterApplicationDetail,
+)
+def get_recruiter_application_detail(
+    application_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
+    job_id: int | None = None,
+):
+    app = get_owned_application(db, application_id, current_recruiter, job_id=job_id)
+    return schemas.RecruiterApplicationDetail(
+        application_id=app.id,
+        student_email=app.user_email,
+        job_id=app.job_id,
+        applied_at=app.applied_at,
+        student_major=app.student_major,
+        student_year=app.student_year,
+        student_name=app.student_name,
+        application_status=app.status,
+        job_title=app.job.title,
+        job_company=app.job.company,
+        has_cv_snapshot=app.cv_snapshot is not None,
+        cv_snapshot=app.cv_snapshot,
+        cv_submitted_at=app.cv_submitted_at,
+    )
 
 
 @router.patch("/applications/{application_id}/status")
@@ -364,34 +565,23 @@ async def update_application_status(
     db: Annotated[Session, Depends(get_db)],
     current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
 ):
-    app = (
-        db.query(models.JobApplication)
-        .options(joinedload(models.JobApplication.job))
-        .filter(models.JobApplication.id == application_id)
-        .first()
-    )
-    if not app or not app.job:
-        raise HTTPException(status_code=404, detail="Application not found.")
-    if not _owns_job(app.job, current_recruiter):
-        raise HTTPException(
-            status_code=403, detail="You do not have permission to update this application."
-        )
-
+    app = get_owned_application(db, application_id, current_recruiter)
     app.status = payload.status
     db.commit()
 
-    message_text = (
-        f"Trạng thái hồ sơ của ứng viên {app.student_name or app.user_email} "
-        f"tại vị trí {app.job.title} đã đổi thành: {payload.status}"
-    )
-    await ws_manager.broadcast(
+    await ws_manager.send_to_user(
+        "student",
+        app.student_id,
         {
             "type": "status_update",
-            "message": message_text,
-            "student_email": app.user_email,
             "application_id": application_id,
+            "job_id": app.job_id,
             "status": payload.status,
-        }
+            "message": (
+                f"Trạng thái hồ sơ tại vị trí {app.job.title} "
+                f"đã đổi thành: {payload.status}"
+            ),
+        },
     )
     return {"success": True, "message": "Application status updated."}
 
@@ -404,10 +594,7 @@ def get_recruiter_notifications(
     rows = (
         db.query(models.JobApplication, models.Job)
         .join(models.Job, models.JobApplication.job_id == models.Job.id)
-        .filter(
-            (models.Job.recruiter_id == current_recruiter.id)
-            | (models.Job.posted_by == current_recruiter.email)
-        )
+        .filter(recruiter_owns_job_filter(current_recruiter))
         .order_by(models.JobApplication.applied_at.desc())
         .limit(10)
         .all()
@@ -417,7 +604,9 @@ def get_recruiter_notifications(
         display_name = app.student_name or app.user_email
         notifications.append(
             {
-                "message": f"Ứng viên {display_name} vừa ứng tuyển vào vị trí {job.title} tại {job.company}!",
+                "application_id": app.id,
+                "job_id": job.id,
+                "message": f"Ứng viên {display_name} vừa ứng tuyển vào vị trí {job.title} tại {job.company}.",
                 "timestamp": app.applied_at.strftime("%H:%M"),
                 "applicant": {
                     "name": display_name,
@@ -432,82 +621,19 @@ def get_recruiter_notifications(
     return notifications
 
 
-# ==================== CVS & STUDENT PROFILE TELEMETRY ====================
-
-
-def _extract_student_telemetry_cv(
-    student: models.Student, synthetic_id: int
-) -> schemas.CVResponse:
-    """Build a marketplace CV card directly from a synced Student + StudentContext row."""
-    raw: dict[str, Any] = {}
-    ai_plan: dict[str, Any] = {}
-    if student.context:
-        if isinstance(student.context.raw_input, dict):
-            raw = student.context.raw_input
-        if isinstance(student.context.ai_plan, dict):
-            ai_plan = student.context.ai_plan
-
-    student_info = raw.get("student_info") if isinstance(raw.get("student_info"), dict) else {}
-    career_goals = raw.get("career_goals") if isinstance(raw.get("career_goals"), dict) else {}
-
-    gpa_raw = student_info.get("gpa", 0.0)
-    try:
-        gpa = max(0.0, min(4.0, float(gpa_raw)))
-    except (TypeError, ValueError):
-        gpa = 0.0
-
-    skills_list: list[str] = []
-    raw_skills = student_info.get("skills")
-    if isinstance(raw_skills, list):
-        skills_list.extend(str(s).strip() for s in raw_skills if str(s).strip())
-    elif isinstance(raw_skills, str):
-        skills_list.extend(s.strip() for s in raw_skills.split(",") if s.strip())
-
-    if not skills_list:
-        skill_analysis = ai_plan.get("skill_analysis")
-        if isinstance(skill_analysis, dict) and isinstance(skill_analysis.get("strengths"), list):
-            skills_list.extend(
-                str(s).strip() for s in skill_analysis["strengths"] if str(s).strip()
-            )
-
-    university = str(student_info.get("university") or "Vietnam-Korea University (VKU)").strip()
-
-    bio = ""
-    if isinstance(ai_plan.get("student_summary"), str) and ai_plan["student_summary"].strip():
-        bio = ai_plan["student_summary"].strip()
-    elif isinstance(career_goals.get("target_role"), str) and career_goals["target_role"].strip():
-        bio = f"Mục tiêu nghề nghiệp: {career_goals['target_role'].strip()}"
-    else:
-        bio = f"Sinh viên năm {student.student_year} chuyên ngành {student.major or 'CNTT'}."
-
-    return schemas.CVResponse(
-        id=synthetic_id,
-        name=student.display_name or student.username,
-        email=student.email,
-        major=student.major or "CNTT",
-        university=university,
-        gpa=round(gpa, 2),
-        skills=", ".join(skills_list) if skills_list else "Python, Git",
-        languages=str(student_info.get("languages") or "Tiếng Anh, Tiếng Việt"),
-        bio=bio,
-        avatar="",
-        certificates="[]",
-        source="student_sync",
-    )
-
-
 @router.post("/cvs", status_code=status.HTTP_201_CREATED)
-async def upsert_cv(
+def upsert_cv(
     payload: schemas.CVCreateRequest,
     db: Annotated[Session, Depends(get_db)],
     current_student: Annotated[models.Student, Depends(get_current_student)],
 ):
     email = current_student.email.lower().strip()
-    existing = db.query(models.StudentCV).filter(models.StudentCV.email == email).first()
+    existing = _find_student_cv(db, current_student)
     now = datetime.now(timezone.utc)
 
     if existing:
         existing.student_id = current_student.id
+        existing.email = email
         existing.name = payload.name.strip()
         existing.major = payload.major.strip()
         existing.university = payload.university.strip()
@@ -517,74 +643,63 @@ async def upsert_cv(
         existing.bio = payload.bio.strip()
         existing.avatar = payload.avatar
         existing.certificates = payload.certificates
-        existing.updated_at = now
-    else:
-        db.add(
-            models.StudentCV(
-                student_id=current_student.id,
-                email=email,
-                name=payload.name.strip(),
-                major=payload.major.strip(),
-                university=payload.university.strip(),
-                gpa=payload.gpa,
-                skills=payload.skills.strip(),
-                languages=payload.languages.strip(),
-                bio=payload.bio.strip(),
-                avatar=payload.avatar,
-                certificates=payload.certificates,
-                updated_at=now,
-            )
-        )
-    db.commit()
 
-    await ws_manager.broadcast(
-        {
-            "type": "chat",
-            "username": "Hệ thống (CV)",
-            "message": f"Ứng viên {payload.name.strip()} vừa cập nhật hồ sơ CV mới!",
-            "timestamp": now.strftime("%H:%M"),
-        }
-    )
-    return {"success": True, "message": "CV synced successfully"}
+        # Preserve newer fields when older clients omit them from POST /cvs.
+        if "projects" in payload.model_fields_set and payload.projects is not None:
+            existing.projects = payload.projects.strip()
+        if "is_published" in payload.model_fields_set and payload.is_published is not None:
+            existing.is_published = payload.is_published
+
+        existing.updated_at = now
+        cv = existing
+    else:
+        cv = models.StudentCV(
+            student_id=current_student.id,
+            email=email,
+            name=payload.name.strip(),
+            major=payload.major.strip(),
+            university=payload.university.strip(),
+            gpa=payload.gpa,
+            skills=payload.skills.strip(),
+            languages=payload.languages.strip(),
+            projects=(payload.projects or "").strip(),
+            bio=payload.bio.strip(),
+            avatar=payload.avatar,
+            certificates=payload.certificates,
+            is_published=bool(payload.is_published) if payload.is_published is not None else False,
+            updated_at=now,
+        )
+        db.add(cv)
+
+    db.commit()
+    db.refresh(cv)
+    return {
+        "success": True,
+        "message": "CV synced successfully",
+        "cv": _cv_to_response(cv),
+    }
+
+
+@router.get("/cvs/me", response_model=schemas.CVResponse)
+def get_my_cv(
+    db: Annotated[Session, Depends(get_db)],
+    current_student: Annotated[models.Student, Depends(get_current_student)],
+):
+    cv = _find_student_cv(db, current_student)
+    if not cv:
+        raise HTTPException(status_code=404, detail="CV not found.")
+    return _cv_to_response(cv)
 
 
 @router.get("/cvs", response_model=list[schemas.CVResponse])
-def list_cvs(db: Annotated[Session, Depends(get_db)]):
-    """Return all explicitly synced CVs plus live profiles pulled from synced Students."""
-    explicit_cvs = db.query(models.StudentCV).order_by(models.StudentCV.id.desc()).all()
-    results: list[schemas.CVResponse] = []
-    seen_emails: set[str] = set()
-
-    for cv in explicit_cvs:
-        seen_emails.add(cv.email.lower().strip())
-        results.append(
-            schemas.CVResponse(
-                id=cv.id,
-                name=cv.name,
-                email=cv.email,
-                major=cv.major,
-                university=cv.university,
-                gpa=cv.gpa,
-                skills=cv.skills,
-                languages=cv.languages,
-                bio=cv.bio,
-                avatar=cv.avatar,
-                certificates=cv.certificates,
-                source="cv_builder",
-            )
-        )
-
-    students = (
-        db.query(models.Student)
-        .options(joinedload(models.Student.context))
-        .order_by(models.Student.updated_at.desc())
+def list_published_cvs(
+    db: Annotated[Session, Depends(get_db)],
+    _current_recruiter: Annotated[models.Recruiter, Depends(get_current_recruiter)],
+):
+    published_cvs = (
+        db.query(models.StudentCV)
+        .filter(models.StudentCV.is_published.is_(True))
+        .order_by(models.StudentCV.updated_at.desc())
         .all()
     )
-    # Use high offset IDs so synced student profiles never collide with integer student_cvs.id
-    offset = 100000
-    for idx, student in enumerate(students, start=1):
-        if student.email.lower().strip() in seen_emails:
-            continue
-        results.append(_extract_student_telemetry_cv(student, synthetic_id=offset + idx))
-
-    return results
+    return [_cv_to_response(cv) for cv in published_cvs]

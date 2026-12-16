@@ -14,6 +14,13 @@ from models import models
 router = APIRouter(prefix="/api/v1/recruiters", tags=["Recruiters"])
 
 
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def _to_profile(recruiter: models.Recruiter) -> schemas.RecruiterProfileResponse:
     return schemas.RecruiterProfileResponse(
         id=recruiter.id,
@@ -22,6 +29,9 @@ def _to_profile(recruiter: models.Recruiter) -> schemas.RecruiterProfileResponse
         email=recruiter.email,
         bio=recruiter.bio,
         skills=recruiter.skills,
+        company_name=recruiter.company_name,
+        company_location=recruiter.company_location,
+        company_website=recruiter.company_website,
         created_at=recruiter.created_at,
     )
 
@@ -46,6 +56,9 @@ def register_recruiter(
         password_hash=hash_password(payload.password),
         name=payload.name.strip(),
         title=payload.title.strip(),
+        company_name=_clean_optional_text(payload.company_name),
+        company_location=_clean_optional_text(payload.company_location),
+        company_website=_clean_optional_text(payload.company_website),
         bio="",
         skills="",
         created_at=now,
@@ -98,6 +111,15 @@ def update_recruiter_me(
     current_recruiter.title = payload.title.strip()
     current_recruiter.bio = payload.bio
     current_recruiter.skills = payload.skills.strip()
+
+    # Preserve company fields when older clients omit them from the request body.
+    if "company_name" in payload.model_fields_set:
+        current_recruiter.company_name = _clean_optional_text(payload.company_name)
+    if "company_location" in payload.model_fields_set:
+        current_recruiter.company_location = _clean_optional_text(payload.company_location)
+    if "company_website" in payload.model_fields_set:
+        current_recruiter.company_website = _clean_optional_text(payload.company_website)
+
     current_recruiter.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(current_recruiter)

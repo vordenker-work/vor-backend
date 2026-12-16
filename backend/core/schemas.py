@@ -186,7 +186,10 @@ class RecruiterRegisterRequest(BaseModel):
     name: str = Field(min_length=2, max_length=255)
     title: str = Field(min_length=2, max_length=255)
     email: EmailStr
-    password: str = Field(min_length=4, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
+    company_name: Optional[str] = Field(default=None, max_length=255)
+    company_location: Optional[str] = Field(default=None, max_length=255)
+    company_website: Optional[str] = Field(default=None, max_length=255)
 
 
 class RecruiterLoginRequest(BaseModel):
@@ -199,6 +202,9 @@ class RecruiterProfileUpdate(BaseModel):
     title: str = Field(min_length=2, max_length=255)
     bio: str = ""
     skills: str = ""
+    company_name: Optional[str] = Field(default=None, max_length=255)
+    company_location: Optional[str] = Field(default=None, max_length=255)
+    company_website: Optional[str] = Field(default=None, max_length=255)
 
 
 class RecruiterProfileResponse(BaseModel):
@@ -208,6 +214,9 @@ class RecruiterProfileResponse(BaseModel):
     email: str
     bio: str
     skills: str
+    company_name: Optional[str] = None
+    company_location: Optional[str] = None
+    company_website: Optional[str] = None
     created_at: datetime
 
 
@@ -228,6 +237,7 @@ class JobPayload(BaseModel):
     gpa: str = ""
     languages: str = ""
     other_reqs: str = ""
+    skills: Optional[list[str]] = None
 
 
 class JobStatusUpdate(BaseModel):
@@ -247,13 +257,35 @@ class JobResponse(BaseModel):
     gpa: str
     languages: str
     other_reqs: str
+    skills: list[str] = []
     created_at: datetime
+
+
+class RecruiterJobSummary(JobResponse):
+    total_applications: int = 0
+    new_applications: int = 0
+    interview_count: int = 0
+
+
+class ApplicationCVSnapshot(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    email: str = ""
+    major: str = ""
+    university: str = ""
+    gpa: float = Field(default=0.0, ge=0.0, le=4.0)
+    skills: str = ""
+    languages: str = ""
+    projects: str = ""
+    bio: str = ""
+    certificates: str = "[]"
 
 
 class JobApplyRequest(BaseModel):
     display_name: Optional[str] = None
     major: Optional[str] = None
     student_year: Optional[int] = Field(default=None, ge=1, le=8)
+    attach_cv: bool = False
+    cv_snapshot: Optional[ApplicationCVSnapshot] = None
 
 
 ApplicationStatus = Literal["applied", "reviewing", "interview", "accepted", "rejected"]
@@ -274,6 +306,12 @@ class RecruiterApplicationItem(BaseModel):
     application_status: str
     job_title: str
     job_company: str
+    has_cv_snapshot: bool = False
+
+
+class RecruiterApplicationDetail(RecruiterApplicationItem):
+    cv_snapshot: Optional[dict[str, Any]] = None
+    cv_submitted_at: Optional[datetime] = None
 
 
 class CVCreateRequest(BaseModel):
@@ -284,13 +322,16 @@ class CVCreateRequest(BaseModel):
     gpa: float = Field(default=0.0, ge=0.0, le=4.0)
     skills: str = ""
     languages: str = ""
+    projects: Optional[str] = None
     bio: str = ""
     avatar: str = ""
     certificates: str = "[]"
+    is_published: Optional[bool] = None
 
 
 class CVResponse(BaseModel):
     id: int
+    student_id: Optional[UUID] = None
     name: str
     email: str
     major: str
@@ -298,8 +339,10 @@ class CVResponse(BaseModel):
     gpa: float
     skills: str
     languages: str
+    projects: str = ""
     bio: str
     avatar: str
     certificates: str
-    source: Literal["cv_builder", "student_sync"] = "cv_builder"
+    is_published: bool = False
+    source: Literal["cv_builder"] = "cv_builder"
 
