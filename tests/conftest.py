@@ -11,6 +11,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+# Application modules create their engines at import time.
+os.environ["DATABASE_URL"] = "sqlite://"
+os.environ["SEED_DEMO_JOBS"] = "false"
+
 from core import database
 from main import app
 from models import models
@@ -23,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def build_alembic_config(database_url: str) -> AlembicConfig:
     cfg = AlembicConfig(str(REPO_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
-    cfg.set_main_option("sqlalchemy.url", database_url)
+    cfg.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
     return cfg
 
 
@@ -71,9 +75,9 @@ def postgres_admin_url() -> str:
 @pytest.fixture(scope="session")
 def postgres_test_engine(postgres_admin_url: str):
     db_name, db_url = create_ephemeral_postgres_db(postgres_admin_url, "fp2_api")
-    command.upgrade(build_alembic_config(db_url), "head")
     engine = create_engine(db_url)
     try:
+        command.upgrade(build_alembic_config(db_url), "head")
         yield engine
     finally:
         engine.dispose()

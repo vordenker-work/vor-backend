@@ -8,9 +8,9 @@ from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from core import schemas
+from core import database, schemas
 from core.auth_deps import get_current_recruiter, get_current_student
-from core.database import SessionLocal, get_db
+from core.database import get_db
 from models import models
 from services.recruiter_access import (
     get_owned_application,
@@ -75,7 +75,7 @@ SEED_JOBS = [
 
 
 def seed_demo_jobs_if_empty() -> None:
-    db = SessionLocal()
+    db = database.SessionLocal()
     try:
         if db.query(models.Job).count() == 0:
             for title, company, salary, location, description, skills in SEED_JOBS:
@@ -207,15 +207,8 @@ def _snapshot_from_student_cv(cv: models.StudentCV) -> dict[str, Any]:
 
 
 def _find_student_cv(db: Session, student: models.Student) -> models.StudentCV | None:
-    email = student.email.lower().strip()
-    return (
-        db.query(models.StudentCV)
-        .filter(
-            (models.StudentCV.student_id == student.id)
-            | (func.lower(models.StudentCV.email) == email)
-        )
-        .first()
-    )
+    # An email can be reused after an account is deleted. Orphans need manual reconciliation.
+    return db.query(models.StudentCV).filter_by(student_id=student.id).first()
 
 
 @router.get("/jobs", response_model=list[schemas.JobResponse])
@@ -303,7 +296,8 @@ def update_job(
     job.salary = payload.salary.strip()
     job.location = payload.location.strip()
     job.description = payload.description.strip()
-    job.logo = payload.logo
+    if "logo" in payload.model_fields_set:
+        job.logo = payload.logo
     job.gpa = payload.gpa.strip()
     job.languages = payload.languages.strip()
     job.other_reqs = payload.other_reqs.strip()
@@ -629,17 +623,22 @@ def upsert_cv(
 ):
     email = current_student.email.lower().strip()
     existing = _find_student_cv(db, current_student)
+    conflicts = db.query(models.StudentCV.id).filter(func.lower(models.StudentCV.email) == email)
+    if existing:
+        conflicts = conflicts.filter(models.StudentCV.id != existing.id)
+    if conflicts.first():
+        raise HTTPException(status_code=409, detail="CV ownership needs to be verified before saving.")
     now = datetime.now(timezone.utc)
 
     if existing:
-        existing.student_id = current_student.id
         existing.email = email
         existing.name = payload.name.strip()
         existing.major = payload.major.strip()
         existing.university = payload.university.strip()
         existing.gpa = payload.gpa
         existing.skills = payload.skills.strip()
-        existing.languages = payload.languages.strip()
+        if "languages" in payload.model_fields_set:
+            existing.languages = payload.languages.strip()
         existing.bio = payload.bio.strip()
         existing.avatar = payload.avatar
         existing.certificates = payload.certificates
@@ -698,7 +697,7 @@ def list_published_cvs(
 ):
     published_cvs = (
         db.query(models.StudentCV)
-        .filter(models.StudentCV.is_published.is_(True))
+        .filter(models.StudentCV.is_published.is_(True), models.StudentCV.student_id.is_not(None))
         .order_by(models.StudentCV.updated_at.desc())
         .all()
     )

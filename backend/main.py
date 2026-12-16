@@ -10,7 +10,7 @@ from routers import ai, auth, marketplace, recruiters, sync, ws
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Schema creation and upgrades are managed exclusively by Alembic.
-    if os.getenv("SEED_DEMO_JOBS", "true").lower() == "true":
+    if os.getenv("SEED_DEMO_JOBS", "false").lower() == "true":
         marketplace.seed_demo_jobs_if_empty()
     yield
 

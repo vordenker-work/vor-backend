@@ -3,9 +3,12 @@ import uuid
 
 from fastapi.testclient import TestClient
 import pytest
+from sqlalchemy import text
 from starlette.websockets import WebSocketDisconnect
 
+from main import app
 from models import models
+from routers import marketplace
 
 
 def _register_recruiter(
@@ -212,7 +215,37 @@ def test_cv_visibility_and_no_telemetry_leakage(client: TestClient, db_session_f
     assert cvs[0]["is_published"] is True
 
 
-def test_application_cv_snapshots_and_idempotency(client: TestClient):
+def test_startup_seeding_is_opt_in_and_uses_test_database(db_session_factory, monkeypatch):
+    with TestClient(app), db_session_factory() as db:
+        assert db.query(models.Job).count() == 0
+    monkeypatch.setenv("SEED_DEMO_JOBS", "true")
+    with TestClient(app), db_session_factory() as db:
+        assert db.query(models.Job).count() == len(marketplace.SEED_JOBS)
+
+
+@pytest.mark.parametrize("orphan", [False, True])
+def test_matching_email_does_not_grant_cv_ownership(client: TestClient, db_session_factory, orphan):
+    student = _register_student(client, "current@example.com", "current")
+    headers = _auth(student["access_token"])
+    owner = _register_student(client, "former@example.com", "former")
+    owner_id = None if orphan else uuid.UUID(owner["student_id"])
+    with db_session_factory() as db:
+        db.add(models.StudentCV(student_id=owner_id, email=student["email"], name="Private CV"))
+        db.commit()
+
+    assert client.get("/api/v1/cvs/me", headers=headers).status_code == 404
+    assert client.post("/api/v1/cvs", headers=headers, json={"name": "Changed"}).status_code == 409
+    recruiter = _register_recruiter(client, "rec@example.com")
+    job = _create_job(client, recruiter["access_token"], "CV ownership")
+    response = client.post(f"/api/v1/jobs/{job['id']}/apply", headers=headers, json={"attach_cv": True})
+    assert response.status_code == 400
+    with db_session_factory() as db:
+        cv = db.query(models.StudentCV).one()
+        assert (cv.student_id, cv.name) == (owner_id, "Private CV")
+        assert db.query(models.JobApplication).count() == 0
+
+
+def test_application_cv_snapshots_and_idempotency(client: TestClient, db_session_factory):
     rec = _register_recruiter(client, "rec_snap@example.com")
     student = _register_student(client, "stu_snap@example.com", "stusnap")
     job_plain = _create_job(client, rec["access_token"], "No CV Job", ["React"])
@@ -255,6 +288,11 @@ def test_application_cv_snapshots_and_idempotency(client: TestClient):
     assert plain_detail["has_cv_snapshot"] is False
     assert plain_detail["cv_snapshot"] is None
     assert plain_detail["cv_submitted_at"] is None
+    with db_session_factory() as db:
+        assert db.scalar(
+            text("SELECT cv_snapshot IS NULL FROM job_applications WHERE id = :id"),
+            {"id": plain_resp.json()["application_id"]},
+        )
 
     # 2. Apply with attach_cv=True freezes a snapshot even when CV is private.
     snap_resp = client.post(
@@ -327,6 +365,9 @@ def test_backwards_compatibility_and_field_preservation(client: TestClient):
     # PUT /jobs/{id} omitting skills preserves existing skills; sending skills=[] clears them.
     job = _create_job(client, rec["access_token"], "Compat Job", ["React", "TypeScript", "react"])
     assert job["skills"] == ["React", "TypeScript"]
+    headers = _auth(rec["access_token"])
+    path = f"/api/v1/jobs/{job['id']}"
+    assert client.put(path, headers=headers, json={**job, "logo": "legacy-logo"}).status_code == 200
 
     legacy_put = client.put(
         f"/api/v1/jobs/{job['id']}",
@@ -341,6 +382,7 @@ def test_backwards_compatibility_and_field_preservation(client: TestClient):
     )
     assert legacy_put.status_code == 200
     assert legacy_put.json()["job"]["skills"] == ["React", "TypeScript"]
+    assert legacy_put.json()["job"]["logo"] == "legacy-logo"
 
     clear_put = client.put(
         f"/api/v1/jobs/{job['id']}",
@@ -351,11 +393,13 @@ def test_backwards_compatibility_and_field_preservation(client: TestClient):
             "location": "Da Nang",
             "description": "Updated description explicitly clearing skills",
             "skills": [],
+            "logo": "",
         },
         headers=_auth(rec["access_token"]),
     )
     assert clear_put.status_code == 200
     assert clear_put.json()["job"]["skills"] == []
+    assert clear_put.json()["job"]["logo"] == ""
 
     # GET /applications/me continues returning list[int].
     client.post(f"/api/v1/jobs/{job['id']}/apply", headers=_auth(student["access_token"]))
