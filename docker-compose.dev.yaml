@@ -1,0 +1,46 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: vor-fp2-dev-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=vor_dev
+      - POSTGRES_PASSWORD=vor_dev_pass
+      - POSTGRES_DB=aicareer_bridge_dev
+    volumes:
+      - fp2_dev_pg_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vor_dev -d aicareer_bridge_dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    networks:
+      - vor-fp2-net
+
+  backend:
+    build: .
+    container_name: vor-fp2-dev-backend
+    restart: unless-stopped
+    environment:
+      - DATABASE_URL=postgresql://vor_dev:vor_dev_pass@db:5432/aicareer_bridge_dev
+      - JWT_SECRET_KEY=dev-fp2-local-secret-not-for-prod
+      - CORS_ORIGINS=*
+      - SEED_DEMO_JOBS=false
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      vor-fp2-net:
+        aliases:
+          - backend
+
+volumes:
+  fp2_dev_pg_data:
+
+networks:
+  vor-fp2-net:
+    name: vor-fp2-net
