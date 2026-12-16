@@ -6,10 +6,12 @@ This document records the backend architectural decisions introduced for FP2 and
 
 ### Alembic as the sole schema manager
 - `Base.metadata.create_all()` was removed from `backend/main.py` lifespan startup, and no runtime `ALTER TABLE` helpers are used.
-- `0001_baseline` captures the exact pre-FP2 (`v0.2.0`) production schema (`students`, `student_context`, `recruiters`, `jobs`, `job_applications`, `student_cvs`).
-- FP2 schema changes are split into two focused revisions:
+- `0001_baseline` matches the six tables emitted by the models at `042fdeb`. The live schema must be checked separately. Python defaults in those models are not PostgreSQL defaults.
+- Subsequent revisions:
   - `0002_fp2_recruiter_job`: nullable `recruiters.company_name`, `company_location`, `company_website`; PostgreSQL `TEXT[]` `jobs.skills` (default `{}`); indexes on `jobs.recruiter_id` and `job_applications.job_id`.
   - `0003_fp2_cv_snapshots`: `student_cvs.projects` (`''`), `student_cvs.is_published` (`false` by default), `job_applications.cv_snapshot` (nullable `JSONB`), and `job_applications.cv_submitted_at`.
+
+  - `0004_reconcile_preview`: repairs JSON `null` snapshots and removes 23 extra PostgreSQL column defaults from early FP2 installations. Existing preview databases should upgrade, never re-stamp.
 
 ### PostgreSQL `TEXT[]` with SQLite test compatibility
 - `jobs.skills` uses a small `StringList` SQLAlchemy `TypeDecorator` (`backend/models/column_types.py`) that compiles to PostgreSQL `TEXT[]` in production/PostgreSQL tests and `JSON` on SQLite.
@@ -25,6 +27,7 @@ This document records the backend architectural decisions introduced for FP2 and
 - Synthetic CV generation (`_extract_student_telemetry_cv` and `100000 + idx` IDs) has been removed. Private `StudentContext` telemetry is never exposed to recruiters.
 - `GET /api/v1/cvs` requires recruiter authentication and returns only `student_cvs` rows with `is_published = TRUE`.
 - Existing CVs default to `is_published = FALSE` during migration `0003_fp2_cv_snapshots`.
+- Reads, edits and attachments require a matching `student_id`. An orphan is not discoverable or claimable by email. Reconcile missing or conflicting ownership manually against verified account history before relinking; keep unresolved records private. A conflicting save returns 409.
 - Applying to a job (`POST /api/v1/jobs/{id}/apply`) does not require a CV. Clients may optionally attach a CV (`attach_cv: true` or explicit `cv_snapshot`), which is frozen in `job_applications.cv_snapshot` at submission time. Historical applications keep `cv_snapshot = NULL` and are never retroactively backfilled.
 
 ### Idempotent application submissions
@@ -40,56 +43,70 @@ This document records the backend architectural decisions introduced for FP2 and
 
 ---
 
-## 2. Production Database Adoption Procedure (`vor-server1`)
+## 2. Production adoption
 
-Do **not** run these steps against production until ready to deploy the FP2 release.
+Keep the existing `.env`, storage bind mount and project name. Confirm `DATABASE_URL`
+points at the same `db:5432` database as `POSTGRES_DB`. Keep the previous images and
+both Git revisions for rollback. Disable `SEED_DEMO_JOBS`. Create the external
+network once (`docker network create vor-fp2-prod`) and set `FP2_NETWORK=vor-fp2-prod`
+in **both** projects. Only FastAPI joins both networks. Remove obsolete host upstream
+overrides; the web containers use `http://backend:8000`.
 
-### Step 1: Take a full backup before touching anything
+For **empty** or **already versioned** databases, `docker compose up -d --build`
+runs a one-shot migration before starting FastAPI. Never stamp these databases.
+For an **unversioned installation**, complete the steps below before running `up`.
+
+### Backup and restore rehearsal
+
+Schedule a write pause. Stop all other writers and leave PostgreSQL running.
+From the backend checkout use Bash, stopping on any error. Keep dumps outside Git.
+
 ```bash
-docker compose exec -T db pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom > "backup_pre_fp2_$(date +%Y%m%d_%H%M%S).dump"
+set -euo pipefail
+umask 077
+backup_dir=$(mktemp -d "$HOME/fp2-backup.XXXXXXXX")
+docker compose build migrate backend
+docker compose stop backend
+docker compose exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_dir/pre-fp2.dump"
+live_sql() {
+    docker compose exec -T db sh -c 'psql -XAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+}
+live_sql < docs/schema.sql > "$backup_dir/live.schema"
+live_sql < docs/counts.sql > "$backup_dir/live.counts"
+bash scripts/rehearse-adoption.sh "$backup_dir"
 ```
 
-### Step 2: Verify the production schema matches `0001_baseline`
-Confirm all six baseline tables exist and `alembic_version` does not exist yet:
-```bash
-docker compose exec db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dt"
-```
+The rehearsal restores the dump into an isolated PostgreSQL 16 container, compares
+live and restored columns, defaults, constraints and indexes against a fresh baseline,
+checks row counts, then stamps and upgrades **the restored copy**. Investigate any
+difference before proceeding. Retain a protected copy of the verified backup.
 
-### Step 3: Deploy the new backend image and stamp the baseline
-```bash
-docker compose build backend
-docker compose run --rm backend alembic -c /app/alembic.ini stamp 0001_baseline
-```
+### First live stamp and upgrade
 
-### Step 4: Apply FP2 migrations
-```bash
-docker compose run --rm backend alembic -c /app/alembic.ini upgrade head
-docker compose run --rm backend alembic -c /app/alembic.ini current
-```
-Expected revision: `0003_fp2_cv_snapshots (head)`.
+Only after a successful rehearsal, with writers still paused, in the same shell:
 
-### Step 5: Verify data integrity and privacy defaults
 ```bash
-docker compose exec db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "
-SELECT
-  (SELECT COUNT(*) FROM student_cvs WHERE is_published = TRUE) AS published_cvs,
-  (SELECT COUNT(*) FROM job_applications WHERE cv_snapshot IS NOT NULL) AS backfilled_snapshots,
-  (SELECT COUNT(*) FROM jobs WHERE skills IS NULL) AS null_job_skills;
-"
-```
-All three counts must be `0` immediately after migration.
-
-### Step 6: Restart the backend container
-```bash
+docker compose run --rm --no-deps migrate alembic -c /app/alembic.ini stamp 0001_baseline
+docker compose run --rm --no-deps migrate
+docker compose run --rm --no-deps migrate alembic -c /app/alembic.ini check
+live_sql < docs/counts.sql > "$backup_dir/upgraded.counts"
+diff -u "$backup_dir/live.counts" "$backup_dir/upgraded.counts"
+live_sql < docs/verify-adoption.sql
 docker compose up -d backend
 ```
 
-### Rollback procedure
-If an issue is found immediately after migration (before new FP2 writes occur):
-```bash
-docker compose run --rm backend alembic -c /app/alembic.ini downgrade 0001_baseline
-```
-For full state restoration, restore the `pg_dump` backup taken in Step 1 into a clean database volume.
+Rebuild and start `vor-web` on the same external network. Verify `/health`,
+`/api/v1/jobs`, login and a recruiter-owned vacancy before reopening traffic.
+Recreate Nginx after changing the backend container address.
+
+### Rollback
+
+Keep writers paused on failure. Prefer reverting the application images with the
+additive columns intact, using the previous Compose files. If restoration is necessary,
+restore the verified archive into a **new** database, compare counts, and switch the
+previous application to it. Preserve the original database. After new writes, reconcile
+them before switching. Downgrading to the baseline drops FP2 columns including CVs.
+Never downgrade to `base` on an adopted database: it drops all six tables.
 
 ---
 
@@ -106,8 +123,9 @@ TEST_POSTGRES_ADMIN_URL=postgresql://vor_dev:vor_dev_pass@127.0.0.1:5433/postgre
   .venv/bin/pytest -v
 ```
 
-Start the isolated development API container and apply migrations:
+Build the development API, migrate the development database, then start the API:
 ```bash
-docker compose -f docker-compose.dev.yaml up -d --build
-docker compose -f docker-compose.dev.yaml exec backend alembic -c /app/alembic.ini upgrade head
+docker compose -f docker-compose.dev.yaml build backend
+docker compose -f docker-compose.dev.yaml run --rm backend alembic -c /app/alembic.ini upgrade head
+docker compose -f docker-compose.dev.yaml up -d backend
 ```

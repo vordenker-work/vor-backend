@@ -113,13 +113,14 @@ Configure application settings by creating a .env file in the project root direc
 
 ## 7. Running with Docker
 
-Deploy the complete database and backend stack locally using Docker Compose:
+For an existing unversioned database, **follow the [backup, restore and adoption guide](docs/FP2-ARCHITECTURE-AND-MIGRATIONS.md) first**. For local development use `docker-compose.dev.yaml` as described there. The commands below assume an empty or already migrated database.
 
 ### 1. Build and Start Services
 ```bash
+docker network create vor-fp2-net  # once; use the same FP2_NETWORK in both projects
 docker compose up --build -d
 ```
-*Starts PostgreSQL on port 5432 and the FastAPI server on port 8000.*
+PostgreSQL starts first. The one-shot `migrate` service upgrades the database before FastAPI starts on port 8000.
 
 ### 2. Verify Container Health
 ```bash
@@ -132,9 +133,10 @@ docker logs -f aicareer-backend
 ```
 
 ### 4. Health Check Endpoint
-Query the server directly to verify database connections and routers are active:
+Check that the process responds, then exercise a database-backed route:
 ```bash
 curl http://localhost:8000/health
+curl -fsS http://localhost:8000/api/v1/jobs
 ```
 Response:
 ```json
@@ -178,7 +180,7 @@ All routes under /api/v1/sync and /api/v1/ai require authentication. Clients mus
 ## 10. Development and MVP Notes
 
 This repository represents an MVP demonstration of the local-first academic planner system. Developers should note the following constraints:
-- **Database Migrations**: Database schemas are initialized dynamically on startup using SQLAlchemy create_all(). There is no versioned migration framework (like Alembic). Avoid schema alterations without manually dropping tables or running script updates.
+- **Database migrations**: Alembic owns the schema. Review generated revisions and run `alembic check` against a migrated test database. The server does not create tables.
 - **Job Reliability**: Asynchronous tasks use FastAPI in-process memory BackgroundTasks. If the Docker container crashes or restarts during execution, jobs will be lost and stuck in PENDING. They do not use a durable queue (like Celery/Redis). Stale pending tasks (greater than 10 minutes) are automatically detected and rescheduled upon subsequent generation requests.
 - **pgvector Integration**: The database utilizes the pgvector/pgvector:pg16 image for future-proofing vector search capabilities. However, RAG and vector databases are not currently used in the core academic plan pipeline.
 - **Security Protocols**: Production deployments will require setting up an HTTPS reverse proxy (like Nginx or Caddy) to secure auth headers. Token revocation, refresh tokens, and API rate-limiting are not yet implemented.

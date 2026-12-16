@@ -17,6 +17,15 @@ services:
       timeout: 3s
       retries: 10
 
+  migrate:
+    build: .
+    command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+    depends_on:
+      db:
+        condition: service_healthy
+
   backend:
     build: .
     container_name: aicareer-backend
@@ -32,9 +41,19 @@ services:
       - OLLAMA_MODEL=${OLLAMA_MODEL:-}
       - OLLAMA_TIMEOUT_SECONDS=${OLLAMA_TIMEOUT_SECONDS:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-*}
-      - SEED_DEMO_JOBS=${SEED_DEMO_JOBS:-true}
+      - SEED_DEMO_JOBS=${SEED_DEMO_JOBS:-false}
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - default
+      - vor-fp2-net
+
+networks:
+  vor-fp2-net:
+    name: ${FP2_NETWORK:-vor-fp2-net}
+    external: true

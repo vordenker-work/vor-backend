@@ -16,8 +16,6 @@ services:
       interval: 3s
       timeout: 3s
       retries: 15
-    networks:
-      - vor-fp2-net
 
   backend:
     build: .
@@ -34,6 +32,7 @@ services:
       db:
         condition: service_healthy
     networks:
+      default:
       vor-fp2-net:
         aliases:
           - backend
@@ -43,4 +42,4 @@ volumes:
 
 networks:
   vor-fp2-net:
-    name: vor-fp2-net
+    name: ${FP2_NETWORK:-vor-fp2-net}
